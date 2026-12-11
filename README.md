@@ -10,8 +10,12 @@
 [![Downloads](https://img.shields.io/github/downloads/mogelpeter/firewall-app/total?style=flat-square&color=2f855a)](https://github.com/mogelpeter/firewall-app/releases)
 [![License: MIT](https://img.shields.io/github/license/mogelpeter/firewall-app?style=flat-square&color=718096)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-4a5568?style=flat-square)](#install)
+[![Status](https://img.shields.io/badge/status-stable-b7791f?style=flat-square)](#)
+[![Written in](https://img.shields.io/badge/written%20in-Rust%20%2B%20Python-b7791f?style=flat-square)](#)
 [![Last commit](https://img.shields.io/github/last-commit/mogelpeter/firewall-app?style=flat-square&color=718096)](https://github.com/mogelpeter/firewall-app/commits/main)
 [![Built with](https://img.shields.io/badge/built%20with-Rust-b7791f?style=flat-square)](#build)
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/Vb48qwrg9B)
+[![Discord user](https://img.shields.io/badge/Discord-%40mogelpeter-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/Vb48qwrg9B)
 
 [Download](https://github.com/mogelpeter/firewall-app/releases/latest) &nbsp;|&nbsp; [Install](#install) &nbsp;|&nbsp; [Features](#features) &nbsp;|&nbsp; [Build](#build)
 

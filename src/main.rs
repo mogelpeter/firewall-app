@@ -1,8 +1,16 @@
 #![windows_subsystem = "windows"]
 
+mod autostart;
+mod engine;
 mod fw;
+mod net;
+mod pages;
+mod popup;
+mod rules;
 mod tray;
+mod traffic;
 mod update;
+mod wfp;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -36,6 +44,9 @@ enum Tab {
     Folder,
     Exe,
     Blocked,
+    Connections,
+    Rules,
+    Statistics,
     Settings,
 }
 
@@ -89,6 +100,10 @@ struct App {
     list_msg: Option<(bool, String)>,
     confirm_all: bool,
 
+    engine: Arc<engine::Engine>,
+    pages: pages::State,
+    ask_item: Option<tray_icon::menu::CheckMenuItem>,
+
     close_to_tray: bool,
     /// present while "close to tray" is on
     tray: Option<tray_icon::TrayIcon>,
@@ -96,6 +111,9 @@ struct App {
     /// set when the app really has to exit, so closing does not just hide it
     quit: Arc<AtomicBool>,
     settings_msg: Option<String>,
+    autostart: bool,
+    /// frames until a start with Windows puts the window away (eframe shows it after the first one)
+    hide_in: Option<u8>,
 }
 
 fn is_elevated() -> bool {
@@ -115,6 +133,15 @@ fn relaunch_elevated() -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    // the question window: started by the running app, so it already has its rights
+    if arg == popup::ARG {
+        return popup::run();
+    }
+    if arg == "--restore-network" && is_elevated() {
+        engine::cleanup_for_uninstall();
+        return Ok(());
+    }
     if !is_elevated() {
         if !relaunch_elevated() {
             rfd::MessageDialog::new()
@@ -218,9 +245,18 @@ impl App {
         cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
         if let Some(w) = window {
             w.color_title_bar(PANEL, TEXT);
-            tray::listen(instance, w, cc.egui_ctx.clone(), quit.clone());
+        }
+        let engine = engine::Engine::new();
+        if is_elevated() {
+            engine.start();
+        }
+        if let Some(w) = window {
+            tray::listen(instance, w, cc.egui_ctx.clone(), quit.clone(), engine.clone());
         }
         let mut app = App {
+            engine,
+            pages: Default::default(),
+            ask_item: None,
             tab: Tab::Folder,
             tx,
             rx,
@@ -246,6 +282,8 @@ impl App {
             window,
             quit,
             settings_msg: None,
+            autostart: autostart::is_enabled(),
+            hide_in: std::env::args().any(|a| a == autostart::ARG).then_some(1),
         };
         app.apply_tray();
         app.reload(&cc.egui_ctx);
@@ -257,9 +295,13 @@ impl App {
     fn apply_tray(&mut self) {
         if !self.close_to_tray {
             self.tray = None;
+            self.ask_item = None;
         } else if self.tray.is_none() {
-            match tray::icon() {
-                Ok(t) => self.tray = Some(t),
+            match tray::icon(self.engine.ask()) {
+                Ok((t, ask)) => {
+                    self.tray = Some(t);
+                    self.ask_item = Some(ask);
+                }
                 Err(e) => self.settings_msg = Some(format!("Tray icon not available: {e}")),
             }
         }
@@ -419,7 +461,7 @@ impl App {
                     match self.tab {
                         Tab::Folder => self.folder_log = vec![(false, e)],
                         Tab::Exe => self.exe_log = vec![(false, e)],
-                        Tab::Blocked | Tab::Settings => self.list_msg = Some((false, e)),
+                        _ => self.list_msg = Some((false, e)),
                     }
                 }
             }
@@ -522,8 +564,23 @@ fn path_label(p: &str) -> RichText {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if is_elevated() {
+            self.engine.shutdown();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        if let Some(n) = self.hide_in {
+            self.hide_in = n.checked_sub(1);
+            match (n, self.window) {
+                // into the tray if there is one, otherwise just minimised
+                (0, Some(w)) if self.tray.is_some() => w.hide(),
+                (0, _) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                _ => ctx.request_repaint(),
+            }
+        }
         // Only hide while there is a tray icon to bring the window back.
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quit.load(Ordering::SeqCst) {
             if let Some(w) = self.window {
@@ -532,10 +589,21 @@ impl eframe::App for App {
             }
         }
         let idle = self.busy.is_none();
+        if let Some(item) = &self.ask_item {
+            if item.is_checked() != self.engine.ask() {
+                item.set_checked(self.engine.ask());
+            }
+        }
+        // these pages show live data
+        if matches!(self.tab, Tab::Connections | Tab::Rules | Tab::Statistics) {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
 
         // Drag & drop: a folder starts a scan, .exe files go to the Block EXE page.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if idle && !dropped.is_empty() {
+        if idle && !dropped.is_empty() && self.tab == Tab::Rules {
+            pages::set_program(&mut self.pages, dropped[0].clone());
+        } else if idle && !dropped.is_empty() {
             if dropped.len() == 1 && dropped[0].is_dir() {
                 self.tab = Tab::Folder;
                 self.scan(ctx, dropped[0].clone());
@@ -563,8 +631,14 @@ impl eframe::App for App {
                     Tab::Folder => self.folder_ui(ui, ctx),
                     Tab::Exe => self.exe_ui(ui, ctx),
                     Tab::Blocked => self.blocked_ui(ui, ctx),
+                    Tab::Connections => self.pages.connections(ui, &self.engine),
+                    Tab::Rules => self.pages.rules(ui, &self.engine),
+                    Tab::Statistics => self.pages.statistics(ui, &self.engine),
                     Tab::Settings => self.settings_ui(ui),
                 });
+                if std::mem::take(&mut self.pages.open_rules) {
+                    self.tab = Tab::Rules;
+                }
             });
     }
 }
@@ -582,6 +656,9 @@ impl App {
                         Tab::Blocked,
                         if self.loaded { format!("Blocked Programs  ({})", self.blocked.len()) } else { "Blocked Programs".into() },
                     ),
+                    (Tab::Connections, "Connections".to_string()),
+                    (Tab::Rules, "Rules".to_string()),
+                    (Tab::Statistics, "Statistics".to_string()),
                     (Tab::Settings, "Settings".to_string()),
                 ];
                 let mut next = self.tab;
@@ -792,6 +869,37 @@ impl App {
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "Settings", "How Firewall Manager behaves.");
         card(ui, PANEL, |ui| {
+            let mut ask = self.engine.ask();
+            if ui.checkbox(&mut ask, "Ask mode").changed() {
+                self.settings_msg = self.engine.set_ask(ask).err();
+                self.autostart = autostart::is_enabled();
+            }
+            ui.label(
+                RichText::new(
+                    "Unknown programs are blocked and a question appears at the bottom right.\n\
+                     The first attempt fails; after \"Allow\" the program gets through when it tries again.\n\
+                     Turns \"Start with Windows\" on. Quitting the app puts the firewall back to normal.",
+                )
+                .color(MUTED),
+            );
+            for p in self.engine.problems() {
+                ui.label(RichText::new(p).color(BAD));
+            }
+            ui.add_space(6.0);
+            if ui.checkbox(&mut self.autostart, "Start with Windows").changed() {
+                self.settings_msg = autostart::set(self.autostart)
+                    .err()
+                    .map(|e| format!("Setting not saved: {e}"));
+                self.autostart = autostart::is_enabled();
+            }
+            ui.label(
+                RichText::new(
+                    "Starts when you sign in, without an administrator prompt.\n\
+                     With \"Close to tray\" on it starts in the tray, otherwise minimised.",
+                )
+                .color(MUTED),
+            );
+            ui.add_space(6.0);
             if ui.checkbox(&mut self.close_to_tray, "Close to tray").changed() {
                 self.settings_msg = tray::save_close_to_tray(self.close_to_tray)
                     .err()

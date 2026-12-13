@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use windows::core::{Interface, BSTR};
-use windows::Win32::Foundation::{S_OK, VARIANT_TRUE};
+use windows::Win32::Foundation::{S_OK, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::WindowsFirewall::{
-    INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule, NET_FW_ACTION_BLOCK,
+    INetFwPolicy2, INetFwRule, INetFwRules, NetFwPolicy2, NetFwRule, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_PROFILE_TYPE2,
     NET_FW_IP_PROTOCOL_ANY, NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE,
     NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NET_FW_RULE_DIR_OUT,
 };
@@ -16,6 +17,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Ole::IEnumVARIANT;
 use windows::Win32::System::Variant::VARIANT;
+
+use crate::rules::Proto;
 
 pub const RULE_PREFIX: &str = "PSFirewallBlock_";
 
@@ -216,12 +219,10 @@ fn blocks_everything(rule: &INetFwRule) -> bool {
     }
 }
 
-/// Reads every rule that carries our prefix, plus rules from other sources that already block a
-/// program completely.
-fn read_rules(rules: &INetFwRules) -> Result<Vec<RawRule>> {
+/// Calls `f` with every rule in the firewall and its name.
+fn for_each_rule(rules: &INetFwRules, mut f: impl FnMut(&INetFwRule, String)) -> Result<()> {
     let unk = unsafe { rules._NewEnum() }.map_err(err)?;
     let en: IEnumVARIANT = unk.cast().map_err(err)?;
-    let mut out = Vec::new();
     loop {
         let mut batch: Vec<VARIANT> = (0..64).map(|_| VARIANT::default()).collect();
         let mut fetched = 0u32;
@@ -233,23 +234,32 @@ fn read_rules(rules: &INetFwRules) -> Result<Vec<RawRule>> {
             let Ok(disp) = IDispatch::try_from(v) else { continue };
             let Ok(rule) = disp.cast::<INetFwRule>() else { continue };
             let Ok(name) = (unsafe { rule.Name() }) else { continue };
-            let name = name.to_string();
-            let ours = name.starts_with(RULE_PREFIX);
-            if !ours && !blocks_everything(&rule) {
-                continue;
-            }
-            let app = unsafe { rule.ApplicationName() }.map(|b| b.to_string()).unwrap_or_default();
-            if !ours && app.is_empty() {
-                continue;
-            }
-            let inbound = unsafe { rule.Direction() }.map(|d| d == NET_FW_RULE_DIR_IN).unwrap_or(false);
-            let enabled = unsafe { rule.Enabled() }.map(|b| b == VARIANT_TRUE).unwrap_or(false);
-            out.push(RawRule { name, app, inbound, enabled, ours });
+            f(&rule, name.to_string());
         }
         if hr != S_OK {
             break;
         }
     }
+    Ok(())
+}
+
+/// Reads every rule that carries our prefix, plus rules from other sources that already block a
+/// program completely.
+fn read_rules(rules: &INetFwRules) -> Result<Vec<RawRule>> {
+    let mut out = Vec::new();
+    for_each_rule(rules, |rule, name| {
+        let ours = name.starts_with(RULE_PREFIX);
+        if !ours && !blocks_everything(rule) {
+            return;
+        }
+        let app = unsafe { rule.ApplicationName() }.map(|b| b.to_string()).unwrap_or_default();
+        if !ours && app.is_empty() {
+            return;
+        }
+        let inbound = unsafe { rule.Direction() }.map(|d| d == NET_FW_RULE_DIR_IN).unwrap_or(false);
+        let enabled = unsafe { rule.Enabled() }.map(|b| b == VARIANT_TRUE).unwrap_or(false);
+        out.push(RawRule { name, app, inbound, enabled, ours });
+    })?;
     Ok(out)
 }
 
@@ -509,6 +519,133 @@ pub fn remove_all() -> Result<RemoveReport> {
     remove_where(|_| true)
 }
 
+// ---- managed rules and default actions ---------------------------------------
+
+/// A rule of the Rules page, of ask mode, or one of the services that stay allowed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spec {
+    pub name: String,
+    /// full path, "System" or empty
+    pub app: String,
+    /// service short name or empty
+    pub service: String,
+    pub inbound: bool,
+    pub allow: bool,
+    pub protocol: Proto,
+    pub remote: String,
+    pub ports: String,
+}
+
+fn add_spec_to(rules: &INetFwRules, s: &Spec) -> Result<()> {
+    let rule: INetFwRule = unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) }.map_err(err)?;
+    unsafe {
+        rule.SetName(&BSTR::from(s.name.as_str())).map_err(err)?;
+        rule.SetDescription(&BSTR::from("Rule of Firewall Manager")).map_err(err)?;
+        if !s.app.is_empty() {
+            rule.SetApplicationName(&BSTR::from(s.app.as_str())).map_err(err)?;
+        }
+        if !s.service.is_empty() {
+            rule.SetServiceName(&BSTR::from(s.service.as_str())).map_err(err)?;
+        }
+        // protocol first: ports are only accepted for TCP and UDP
+        match s.protocol {
+            Proto::Any => {}
+            Proto::Tcp => rule.SetProtocol(6).map_err(err)?,
+            Proto::Udp => rule.SetProtocol(17).map_err(err)?,
+        }
+        let ports: String = s.ports.split_whitespace().collect();
+        if !ports.is_empty() {
+            let ports = BSTR::from(ports);
+            if s.inbound { rule.SetLocalPorts(&ports) } else { rule.SetRemotePorts(&ports) }.map_err(err)?;
+        }
+        let remote: String = s.remote.split_whitespace().collect();
+        if !remote.is_empty() {
+            rule.SetRemoteAddresses(&BSTR::from(remote)).map_err(err)?;
+        }
+        rule.SetDirection(if s.inbound { NET_FW_RULE_DIR_IN } else { NET_FW_RULE_DIR_OUT }).map_err(err)?;
+        rule.SetAction(if s.allow { NET_FW_ACTION_ALLOW } else { NET_FW_ACTION_BLOCK }).map_err(err)?;
+        rule.SetProfiles(NET_FW_PROFILE2_ALL.0).map_err(err)?;
+        rule.SetEnabled(VARIANT_TRUE).map_err(err)?;
+        rules.Add(&rule).map_err(err)
+    }
+}
+
+pub fn add_spec(s: &Spec) -> Result<()> {
+    let _com = ComGuard::new();
+    let rules = unsafe { policy()?.Rules() }.map_err(err)?;
+    add_spec_to(&rules, s)
+}
+
+/// Makes the rules whose name starts with `prefix` exactly the wanted ones. Managed rules never
+/// change under the same name, so only missing ones are added and unwanted ones removed.
+pub fn sync_specs(prefix: &str, wanted: &[Spec]) -> Result<()> {
+    let _com = ComGuard::new();
+    let rules = unsafe { policy()?.Rules() }.map_err(err)?;
+    let mut present = HashSet::new();
+    for_each_rule(&rules, |_, name| {
+        if name.starts_with(prefix) {
+            present.insert(name);
+        }
+    })?;
+    for name in &present {
+        if !wanted.iter().any(|w| w.name == *name) {
+            unsafe { rules.Remove(&BSTR::from(name.as_str())) }.map_err(err)?;
+        }
+    }
+    let mut failed = None;
+    for w in wanted.iter().filter(|w| !present.contains(&w.name)) {
+        if let Err(e) = add_spec_to(&rules, w) {
+            failed = Some(format!("{}: {e}", w.name));
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// What ask mode changes, per network type.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub block_outbound: bool,
+    /// Windows' own "has been blocked" notification is off
+    pub quiet: bool,
+}
+
+const PROFILES: [NET_FW_PROFILE_TYPE2; 3] = [NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC];
+
+pub fn enabled_everywhere() -> Result<bool> {
+    let _com = ComGuard::new();
+    let pol = policy()?;
+    for p in PROFILES {
+        if unsafe { pol.get_FirewallEnabled(p) }.map_err(err)? != VARIANT_TRUE {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn defaults() -> Result<[Profile; 3]> {
+    let _com = ComGuard::new();
+    let pol = policy()?;
+    let mut out = [Profile { block_outbound: false, quiet: false }; 3];
+    for (o, p) in out.iter_mut().zip(PROFILES) {
+        o.block_outbound = unsafe { pol.get_DefaultOutboundAction(p) }.map_err(err)? == NET_FW_ACTION_BLOCK;
+        o.quiet = unsafe { pol.get_NotificationsDisabled(p) }.map_err(err)? == VARIANT_TRUE;
+    }
+    Ok(out)
+}
+
+pub fn set_defaults(wanted: [Profile; 3]) -> Result<()> {
+    let _com = ComGuard::new();
+    let pol = policy()?;
+    for (w, p) in wanted.iter().zip(PROFILES) {
+        let action = if w.block_outbound { NET_FW_ACTION_BLOCK } else { NET_FW_ACTION_ALLOW };
+        unsafe {
+            pol.put_DefaultOutboundAction(p, action).map_err(err)?;
+            pol.put_NotificationsDisabled(p, if w.quiet { VARIANT_TRUE } else { VARIANT_FALSE }).map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
 /// Recursively collects `.exe` files; unreadable directories are reported, symlinks are not followed.
 pub fn scan_exes(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut files = Vec::new();
@@ -622,6 +759,42 @@ mod tests {
 #[cfg(test)]
 mod com_tests {
     use super::*;
+
+    /// Needs an elevated shell: `cargo test -- --ignored`
+    #[test]
+    #[ignore]
+    fn managed_rules_follow_the_wanted_list() {
+        const P: &str = "FWM_Test_";
+        let spec = |n: &str| Spec {
+            name: format!("{P}{n}"),
+            app: r"C:\fwm_test\a.exe".into(),
+            service: String::new(),
+            inbound: false,
+            allow: true,
+            protocol: Proto::Tcp,
+            remote: "10.0.0.0/8, 192.0.2.1".into(),
+            ports: "80, 1000-2000".into(),
+        };
+        let names = || {
+            let _c = ComGuard::new();
+            let rules = unsafe { policy().unwrap().Rules() }.unwrap();
+            let mut v = Vec::new();
+            for_each_rule(&rules, |_, n| {
+                if n.starts_with(P) {
+                    v.push(n);
+                }
+            })
+            .unwrap();
+            v.sort();
+            v
+        };
+        sync_specs(P, &[spec("1"), spec("2")]).unwrap();
+        assert_eq!(names(), ["FWM_Test_1", "FWM_Test_2"]);
+        sync_specs(P, &[spec("2"), spec("3")]).unwrap();
+        assert_eq!(names(), ["FWM_Test_2", "FWM_Test_3"]);
+        sync_specs(P, &[]).unwrap();
+        assert!(names().is_empty());
+    }
 
     /// Needs an elevated shell: `cargo test -- --ignored`
     #[test]

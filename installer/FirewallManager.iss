@@ -1,4 +1,4 @@
-; Inno Setup script. Build: ISCC /DAppVersion=3.2.0 installer\FirewallManager.iss  (after cargo build --release)
+; Inno Setup script. Build: ISCC /DAppVersion=3.3.0 installer\FirewallManager.iss  (after cargo build --release)
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
@@ -36,6 +36,12 @@ Filename: "{app}\FirewallManager.exe"; Description: "Start Firewall Manager"; Fl
 
 ; The blocked list (blocked.txt / blocked.bak) lives in the install folder but is not part of the
 ; install, so uninstalling or updating keeps it. The update downloads and the desktop shortcut are removed.
+[UninstallRun]
+; give the firewall its normal behaviour back and remove the app's allow and timed rules
+Filename: "{app}\FirewallManager.exe"; Parameters: "--restore-network"; Flags: runhidden waituntilterminated; RunOnceId: "RestoreNetwork"
+; the "Start with Windows" task, if it was switched on
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN FirewallManager /F"; Flags: runhidden; RunOnceId: "RemoveAutostart"
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\update"
 Type: files; Name: "{autodesktop}\Firewall Manager.lnk"

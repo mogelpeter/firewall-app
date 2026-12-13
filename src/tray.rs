@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0};
@@ -20,6 +20,8 @@ use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindowAsync, ASFW_ANY, SW_MINIMIZE, SW_RESTORE,
 };
+
+use crate::engine::Engine;
 
 const SETTING: &str = "close_to_tray=1";
 
@@ -126,7 +128,7 @@ pub fn claim_instance() -> Option<Instance> {
 
 /// Shows the window whenever a second start, a tray click or the tray menu asks for it.
 /// "Quit" sets `quit` so the close that follows is not turned into hiding. Call once.
-pub fn listen(instance: Instance, window: Window, ctx: egui::Context, quit: Arc<AtomicBool>) {
+pub fn listen(instance: Instance, window: Window, ctx: egui::Context, quit: Arc<AtomicBool>, engine: Arc<Engine>) {
     let c = ctx.clone();
     std::thread::spawn(move || {
         while unsafe { WaitForSingleObject(HANDLE(instance.0 as *mut _), INFINITE) } == WAIT_OBJECT_0 {
@@ -142,6 +144,16 @@ pub fn listen(instance: Instance, window: Window, ctx: egui::Context, quit: Arc<
         }
     }));
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+        if e.id() == "ask" {
+            // no window for this one; the Settings page shows an error if it did not work
+            let engine = engine.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                engine.toggle_ask();
+                ctx.request_repaint();
+            });
+            return;
+        }
         window.show();
         if e.id() == "quit" {
             quit.store(true, Ordering::SeqCst);
@@ -151,11 +163,13 @@ pub fn listen(instance: Instance, window: Window, ctx: egui::Context, quit: Arc<
     })));
 }
 
-/// The tray icon; dropping it removes it. Must be created on the UI thread.
-pub fn icon() -> Result<TrayIcon, String> {
+/// The tray icon and its "Ask mode" entry; dropping the icon removes it. Must be created on the
+/// UI thread.
+pub fn icon(ask_on: bool) -> Result<(TrayIcon, CheckMenuItem), String> {
     let open = MenuItem::with_id("open", "Open Firewall Manager", true, None);
     let quit = MenuItem::with_id("quit", "Quit", true, None);
-    let menu = Menu::with_items(&[&open, &quit]).map_err(|e| e.to_string())?;
+    let ask = CheckMenuItem::with_id("ask", "Ask mode", true, ask_on, None);
+    let menu = Menu::with_items(&[&open, &ask, &quit]).map_err(|e| e.to_string())?;
     let image = Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).map_err(|e| e.to_string())?;
     TrayIconBuilder::new()
         .with_tooltip("Firewall Manager")
@@ -163,5 +177,6 @@ pub fn icon() -> Result<TrayIcon, String> {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()
+        .map(|t| (t, ask))
         .map_err(|e| e.to_string())
 }
